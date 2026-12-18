@@ -154,7 +154,7 @@ TTS（irodori-cpu-say、--low-memory なし）:
 Apache-2.0（LICENSE 参照）。Irodori-TTS / Haas-ja / whisper.cpp 本体とモデル重みの
 ライセンスは各配布元に従うこと。
 
-## speech.cpp バックエンド（任意・未計測の v1.5）
+## speech.cpp バックエンド（任意、v1.5変換・計測済み）
 
 `VOICE_CALL_STT=speechcpp` で、speech.cpp の常駐 worker
 （`speech worker MODEL --device cpu`、JSON Lines）を STT に使う。
@@ -166,9 +166,19 @@ haas-gguf（Haas-ja-v1.5 q8_0 CPU常駐、E2E中央値0.60秒）。
 
 2026-12-18 実測（Ryzen 5 4500、CPU、常駐worker、5回中央値、参考値）:
 speech.cpp 0.19.0 + Haas-ja-v1.0 Q4_K は6.4秒発話で0.606秒（12スレッド）、
-0.505秒（8スレッド）。Haas-ja-v1.5 の speech.cpp レイアウト GGUF は
-カタログ未掲載で、変換には Haas-ASR の実行が必要なため未計測。
-v1.5 で勝てば既定を切り替える。
+0.505秒（8スレッド）。
+
+Haas-ja-v1.5 は本人の許可で Haas-ASR を実行し、speech.cpp の
+reference/fastconformer/convert.py で F32 GGUF（layout 8、2.51GB）へ変換、
+`speech quantize` で Q8_0（683,840,800 bytes）と Q4_K（379,360,544 bytes）を
+作成した。Q8_0 常駐worker（12スレッド）はテスト文3件すべて正確
+（6.4秒文は句読点付き完全一致）。ただし計測時は他作業でCPU使用率
+88〜100%と飽和しており、6.4秒文の中央値は1.03〜1.41秒とばらついた
+（最良run 0.88秒）。同条件の交互計測では haas-gguf の推論
+（encoder+decoder）も1.0〜5.5秒にばらついた。負荷の軽い条件で測った
+既定 haas-gguf 常駐0.60秒を上回る根拠が得られなかったため、既定は
+haas-gguf のまま維持し、speech.cpp は任意バックエンドとする。
+CPUが空いた条件で再計測して勝てば既定を切り替える。
 
 ライセンスは NOTICE.md 参照（speech.cpp / ggml / whisper.cpp は MIT、
 Haas-ja は Apache-2.0）。
