@@ -21,7 +21,7 @@
   -> PC 127.0.0.1:8791 server.py (Python stdlibのみ)
        POST /api/utterance : whisper.cpp (ggml-small, ja) で文字起こし -> pendingキュー
        GET  /api/pending   : 未返答の発話一覧
-       POST /api/reply     : 返答テキスト -> irodori-cpu-say.exe (PDD 4step) -> WAV
+       POST /api/reply     : 返答テキスト -> irodori-CPU-windows (irodori-cpu-say.exe, PDD 4step) -> WAV
        GET  /api/status?id= / GET /api/audio?id=
   <- Muse 側 hook (10秒ポーリング)
        Tailscale 経由で http://<tailnet-ip>:8791/api/pending を確認し、
@@ -41,8 +41,9 @@
 - Tailscale（Serve 有効化）
 - whisper.cpp Windows ビルド（`whisper-cli.exe`）と `ggml-small.bin`
   （Hugging Face `ggerganov/whisper.cpp`）。モデル重みはリポジトリに含めない。
-- Irodori-TTS 実行ファイル（irodori-cpu 系）とモデル GGUF、声ファイル GGUF。
-  重み・声ファイルはリポジトリに含めない。
+- Irodori-TTS Windows版 [zapabob/irodori-CPU-windows](https://github.com/zapabob/irodori-CPU-windows)
+  の実行ファイル（`irodori-cpu-say.exe`、PDD 4step対応）とモデル GGUF、声ファイル GGUF。
+  speech.cpp は使わない。重み・声ファイルはリポジトリに含めない。
 
 ## 設定（環境変数）
 
