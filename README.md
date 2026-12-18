@@ -89,6 +89,13 @@ STT（常駐 whisper-server、テスト文は small 系で完全一致）:
 - **small-q5_1 GPU (CUDA): 0.32秒**（初回のみウォームアップ要、起動時に無音で実施）
 - base-q5_1 (60MB) GPU: 0.19秒だが「ボブニャン→ぼぶんやん」「音声通話→音声2話」と誤認識
 - kotoba-whisper-v2.0-q5_0 (538MB、日本語蒸留) CPU: 19.96秒・完全一致、GPU: 空文字で使用不可
+- Haas-ja-v1.5 GGUF（third-intelligence、Apache-2.0、2026-12-18夜に変換・計測）:
+  q8_0 (634MiB) CPU 12スレッドで推論中央値 約0.76秒、q4_k (344MiB) 約0.65〜0.81秒。
+  テスト文3件（6.40/3.64/5.88秒）とも句読点付きで正確（「午後3時」表記）。
+  ただし CLI 毎回起動はモデル読込込みで q8_0 約2.18秒 / q4_k 約1.52秒。
+  CUDA/Vulkan ビルドはこのPCでは不可（CUDA 13.3 のコンパイラ判定失敗、Vulkan SDKなし）。
+  常駐 whisper GPU 0.32秒より遅いため既定 STT は whisper のまま。Haas は
+  GPUなし環境や句読点精度を優先する場合の代替候補。
 - 旧構成（small f16 CLI、毎回モデル読込）: 8.3〜11.38秒
 
 TTS（irodori-cpu-say、--low-memory なし）:
