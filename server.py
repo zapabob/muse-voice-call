@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""Voice-call server v0.2 (Windows). Stdlib only.
+"""Voice-call server v0.3 (Windows). Stdlib only. CPU-only: no GPU use
+(the GPU is reserved for local AI).
 
 Latency design:
-- STT: persistent whisper-server subprocess (model stays loaded, quantized
-  ggml model by default), CLI fallback if the server is unavailable.
+- STT: Haas-ja-v1.5 GGUF (q8_0) kept resident via `haas-gguf --live-stdin
+  --method draft --backend cpu`; each utterance is fed as framed float32
+  PCM plus trailing silence, the committed-text suffix is the transcript,
+  so per-utterance cost is inference only (~0.7 s for 6.4 s speech).
+  Fallback: whisper.cpp CPU (`--no-gpu`) resident server / CLI, selected
+  with VOICE_CALL_STT=whisper-cpu.
 - First voice: a cached acknowledgment WAV (synthesized once at startup,
   no agent/token involved) is played by the page as soon as recording stops.
 - Reply audio: synthesized sentence by sentence; the page polls every
@@ -15,7 +20,7 @@ sent to the main chat. Thinking should live in one persistent chat session
 so the system prompt + history prefix can be reused (KV/prompt cache);
 see README.
 """
-import json, os, re, subprocess, threading, time, urllib.request, uuid, wave
+import array, json, os, queue, re, struct, subprocess, threading, time, urllib.request, uuid, wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
@@ -33,6 +38,10 @@ WHISPER = _env_path("VOICE_CALL_WHISPER_EXE", ROOT / "whisper" / "Release" / "wh
 WHISPER_SERVER = _env_path("VOICE_CALL_WHISPER_SERVER_EXE",
                            ROOT / "whisper" / "Release" / "whisper-server.exe")
 WHISPER_MODEL = _env_path("VOICE_CALL_WHISPER_MODEL", ROOT / "ggml-small-q5_1.bin")
+STT_BACKEND = os.environ.get("VOICE_CALL_STT", "haas").strip().lower()
+HAAS_EXE = _env_path("VOICE_CALL_HAAS_EXE", ROOT / "haas" / "haas-gguf.exe")
+HAAS_MODEL = _env_path("VOICE_CALL_HAAS_MODEL", ROOT / "haas-ja-v1.5-q8_0.gguf")
+HAAS_THREADS = os.environ.get("VOICE_CALL_HAAS_THREADS", "12")
 IRODORI_EXE = _env_path("VOICE_CALL_IRODORI_EXE", ROOT / "irodori" / "irodori-cpu-say.exe")
 IRODORI_MODEL = _env_path("VOICE_CALL_IRODORI_MODEL",
                           ROOT / "irodori" / "Irodori-TTS-1.3B-PDD-4step-v5-Q8_0.gguf")
@@ -68,7 +77,7 @@ def ensure_whisper_server():
         return False
     try:
         _whisper_proc = subprocess.Popen(
-            [str(WHISPER_SERVER), "-m", str(WHISPER_MODEL), "-l", "ja",
+            [str(WHISPER_SERVER), "-m", str(WHISPER_MODEL), "-l", "ja", "-ng",
              "-t", "8", "-bs", "1", "-bo", "1",
              "--host", "127.0.0.1", "--port", str(WHISPER_PORT)],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -76,7 +85,7 @@ def ensure_whisper_server():
         for _ in range(120):
             try:
                 urllib.request.urlopen(f"http://127.0.0.1:{WHISPER_PORT}/", timeout=2)
-                try:  # warm up: first GPU inference can compile for a long time
+                try:  # warm up the resident model
                     import io as _io
                     buf = _io.BytesIO()
                     with wave.open(buf, "wb") as w:
@@ -107,20 +116,124 @@ def _transcribe_server(wav_path: Path) -> str:
             r = urllib.request.urlopen(req, timeout=120).read()
             return json.loads(r).get("text", "").strip()
 
-def transcribe(wav_path: Path) -> str:
+def transcribe_whisper(wav_path: Path) -> str:
     if ensure_whisper_server():
         try:
             return _transcribe_server(wav_path)
         except Exception:
             pass  # fall through to CLI
     prefix = wav_path.with_suffix("")
-    subprocess.run([str(WHISPER), "-m", str(WHISPER_MODEL), "-l", "ja",
+    subprocess.run([str(WHISPER), "-m", str(WHISPER_MODEL), "-l", "ja", "-ng",
                     "-t", "8", "-bs", "1", "-bo", "1", "-nt", "-np",
                     "-otxt", "-of", str(prefix), "-f", str(wav_path)],
                    check=True, timeout=300, stdin=subprocess.DEVNULL,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     txt = Path(str(prefix) + ".txt")
     return txt.read_text(encoding="utf-8").strip() if txt.exists() else ""
+
+# --- STT: resident Haas-ja (CPU only, --live-stdin --method draft) ---
+_haas_proc = None
+_haas_lines = None
+_haas_committed = ""
+_haas_count = 0
+_haas_lock = threading.Lock()
+def _haas_reader(proc, q):
+    try:
+        for raw in proc.stdout:
+            q.put(raw.decode("utf-8", "replace").rstrip("\r\n"))
+    except Exception:
+        pass
+    q.put(None)
+def _haas_stop():
+    global _haas_proc, _haas_committed, _haas_count
+    if _haas_proc:
+        try: _haas_proc.kill()
+        except Exception: pass
+    _haas_proc = None; _haas_committed = ""; _haas_count = 0
+def ensure_haas():
+    global _haas_proc, _haas_lines
+    if _haas_proc and _haas_proc.poll() is None:
+        return True
+    if not HAAS_EXE.exists() or not HAAS_MODEL.exists():
+        return False
+    try:
+        _haas_proc = subprocess.Popen(
+            [str(HAAS_EXE), "-m", str(HAAS_MODEL), "--backend", "cpu",
+             "-t", HAAS_THREADS, "--live-stdin", "--method", "draft",
+             "--pause", "0.6"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL)
+        _haas_lines = queue.Queue()
+        threading.Thread(target=_haas_reader, args=(_haas_proc, _haas_lines),
+                         daemon=True).start()
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            line = _haas_lines.get(timeout=max(1, deadline - time.time()))
+            if line is None: break
+            if line == "READY": return True
+    except Exception:
+        pass
+    _haas_stop()
+    return False
+def _wav_pcm16k(wav_path: Path):
+    with wave.open(str(wav_path), "rb") as w:
+        ch, sw, rate, n = w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
+        raw = w.readframes(n)
+    if rate != 16000:
+        raise ValueError(f"expected 16kHz wav, got {rate}")
+    if sw == 2:
+        a = array.array("h"); a.frombytes(raw[:len(raw) // 2 * 2])
+        vals = [x / 32768.0 for x in a]
+    elif sw == 4:
+        a = array.array("f"); a.frombytes(raw[:len(raw) // 4 * 4])
+        vals = list(a)
+    else:
+        raise ValueError(f"unsupported sample width {sw}")
+    if ch > 1:
+        vals = [sum(vals[i:i + ch]) / ch for i in range(0, len(vals) - ch + 1, ch)]
+    return vals
+def transcribe_haas(wav_path: Path) -> str:
+    global _haas_committed, _haas_count
+    pcm = _wav_pcm16k(wav_path)
+    with _haas_lock:
+        for attempt in range(2):
+            if not ensure_haas():
+                raise RuntimeError("haas unavailable")
+            try:
+                data = pcm + [0.0] * int(16000 * 0.8)  # silence commits the phrase
+                _haas_proc.stdin.write(struct.pack("<I", len(data)))
+                _haas_proc.stdin.write(struct.pack("<%df" % len(data), *data))
+                _haas_proc.stdin.flush()
+                deadline = time.time() + 90
+                while time.time() < deadline:
+                    line = _haas_lines.get(timeout=max(1, deadline - time.time()))
+                    if line is None:
+                        raise RuntimeError("haas exited")
+                    if "\t" not in line:
+                        continue
+                    committed = line.split("\t", 1)[0]
+                    if committed == _haas_committed:
+                        continue  # draft-only update, phrase not committed yet
+                    text = (committed[len(_haas_committed):]
+                            if committed.startswith(_haas_committed) else committed)
+                    _haas_committed = committed
+                    _haas_count += 1
+                    if _haas_count >= 50 or len(_haas_committed) > 4000:
+                        _haas_stop()  # recycle between utterances; reload ~1 s
+                    return text.strip()
+                raise RuntimeError("haas timeout")
+            except Exception:
+                _haas_stop()
+                if attempt == 1:
+                    raise
+    raise RuntimeError("haas failed")
+def transcribe(wav_path: Path) -> str:
+    if STT_BACKEND != "whisper-cpu":
+        try:
+            return transcribe_haas(wav_path)
+        except Exception:
+            pass  # fall back to whisper CPU below
+    return transcribe_whisper(wav_path)
 
 # --- TTS: sentence by sentence, first part served immediately ---
 def split_sentences(text: str):
@@ -238,7 +351,13 @@ class H(BaseHTTPRequestHandler):
             self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
         elif path.endswith("/api/health"):
-            self.send_json({"ok": True, "whisper": WHISPER.exists(),
+            self.send_json({"ok": True, "stt_backend": STT_BACKEND,
+                            "stt_device": "cpu",
+                            "haas": HAAS_EXE.exists(),
+                            "haas_model": HAAS_MODEL.exists(),
+                            "haas_model_name": HAAS_MODEL.name,
+                            "haas_running": bool(_haas_proc and _haas_proc.poll() is None),
+                            "whisper": WHISPER.exists(),
                             "whisper_server": WHISPER_SERVER.exists(),
                             "whisper_model": WHISPER_MODEL.exists(),
                             "whisper_model_name": WHISPER_MODEL.name,
@@ -300,7 +419,8 @@ class H(BaseHTTPRequestHandler):
             self.send_json({"error": str(e)}, 500)
 
 if __name__ == "__main__":
-    threading.Thread(target=ensure_whisper_server, daemon=True).start()
+    threading.Thread(target=(ensure_whisper_server if STT_BACKEND == "whisper-cpu"
+                             else ensure_haas), daemon=True).start()
     threading.Thread(target=ensure_filler, daemon=True).start()
     servers = [ThreadingHTTPServer(("127.0.0.1", PORT), H)]
     tailnet_ip = os.environ.get("VOICE_CALL_TAILNET_IP", "").strip()

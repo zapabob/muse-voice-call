@@ -1,7 +1,8 @@
-# muse-voice-call（Irodori TTS + whisper.cpp STT / Tailscale）
+# muse-voice-call（Irodori TTS + Haas-ja STT、CPU専用 / Tailscale）
 
 公式音声通話ではなく、メインチャットと同じ Muse が発話内容を考え、
-声だけ Irodori-TTS、耳は whisper.cpp という構成の音声通話ブリッジ。
+声だけ Irodori-TTS、耳は Haas-ja-v1.5 という構成の音声通話ブリッジ。
+STT/TTS とも CPU 専用で GPU は使わない（GPU はローカルAI用に空ける）。
 キャラ同一性への違和感が少なく、発言規制もチャットと同じになる。
 
 ## 使い方
@@ -19,7 +20,7 @@
 ブラウザ(マイク, WAV 16kHz化)
   -> https://<this-host>.<your-tailnet>.ts.net/voice-call/  (Tailscale Serve, tailnet限定)
   -> PC 127.0.0.1:8791 server.py (Python stdlibのみ)
-       POST /api/utterance : whisper-server常駐 (ggml-small-q5_1, GPU推奨, ja) で文字起こし -> pendingキュー
+       POST /api/utterance : Haas-ja-v1.5 q8_0 常駐 (--live-stdin draft, CPU) で文字起こし -> pendingキュー
        GET  /api/pending   : 未返答の発話一覧
        POST /api/reply     : 返答テキスト -> 文ごとに irodori-CPU-windows (PDD 4step) -> WAV parts
        GET  /api/status?id= / GET /api/audio?id=&part=n / GET /api/filler (相づちキャッシュ)
@@ -39,9 +40,13 @@
 
 - Windows PC + Python 3.12（stdlib のみ、追加パッケージ不要）
 - Tailscale（Serve 有効化）
-- whisper.cpp Windows ビルド（CUDA版推奨。`whisper-server.exe` を常駐させ
-  モデルを読込済みに保つ）と量子化モデル `ggml-small-q5_1.bin`（190MB、
-  Hugging Face `ggerganov/whisper.cpp`）。モデル重みはリポジトリに含めない。
+- Haas-ja-v1.5 GGUF ランタイム `haas-gguf.exe`（CPUビルド、`--backend cpu`）
+  と量子化モデル `haas-ja-v1.5-q8_0.gguf`（634MiB、third-intelligence、
+  Apache-2.0）。q8_0 は公式推奨で f16 と同等 CER、q4_k（344MiB）と
+  実測レイテンシはほぼ同じだったため精度側を採用。モデル重みは含めない。
+- フォールバック用に whisper.cpp Windows CPUビルドと
+  `ggml-small-q5_1.bin`（190MB）。`VOICE_CALL_STT=whisper-cpu` で切替、
+  whisper 側も `--no-gpu` 固定で GPU は使わない。
 - Irodori-TTS Windows版 [zapabob/irodori-CPU-windows](https://github.com/zapabob/irodori-CPU-windows)
   の実行ファイル（`irodori-cpu-say.exe`、PDD 4step対応）とモデル GGUF、声ファイル GGUF。
   speech.cpp は使わない。重み・声ファイルはリポジトリに含めない。
@@ -53,6 +58,10 @@
 | `VOICE_CALL_TAILNET_IP` | （未設定なら localhost のみ）このPCの tailnet IP |
 | `VOICE_CALL_PORT` | `8791` |
 | `VOICE_CALL_PYTHON` | PATH 上の `python` |
+| `VOICE_CALL_STT` | `haas`（`whisper-cpu` でフォールバック） |
+| `VOICE_CALL_HAAS_EXE` | `<root>\haas\haas-gguf.exe` |
+| `VOICE_CALL_HAAS_MODEL` | `<root>\haas-ja-v1.5-q8_0.gguf` |
+| `VOICE_CALL_HAAS_THREADS` | `12` |
 | `VOICE_CALL_WHISPER_EXE` | `<root>\whisper\Release\whisper-cli.exe` |
 | `VOICE_CALL_WHISPER_SERVER_EXE` | `<root>\whisper\Release\whisper-server.exe` |
 | `VOICE_CALL_WHISPER_MODEL` | `<root>\ggml-small-q5_1.bin` |
@@ -84,19 +93,18 @@ python3 -c 'import json,sys; print(json.dumps({"id": sys.argv[1], "text": sys.ar
 
 ## 実測レイテンシ（2026-12-18、Ryzen 5 4500 / RTX 5060 Ti、6.4秒テスト発話、各5回中央値）
 
-STT（常駐 whisper-server、テスト文は small 系で完全一致）:
-- small f16 CPU: 4.53秒 / small-q5_1 (190MB) CPU: 4.07秒
-- **small-q5_1 GPU (CUDA): 0.32秒**（初回のみウォームアップ要、起動時に無音で実施）
-- base-q5_1 (60MB) GPU: 0.19秒だが「ボブニャン→ぼぶんやん」「音声通話→音声2話」と誤認識
-- kotoba-whisper-v2.0-q5_0 (538MB、日本語蒸留) CPU: 19.96秒・完全一致、GPU: 空文字で使用不可
-- Haas-ja-v1.5 GGUF（third-intelligence、Apache-2.0、2026-12-18夜に変換・計測）:
-  q8_0 (634MiB) CPU 12スレッドで推論中央値 約0.76秒、q4_k (344MiB) 約0.65〜0.81秒。
-  テスト文3件（6.40/3.64/5.88秒）とも句読点付きで正確（「午後3時」表記）。
-  ただし CLI 毎回起動はモデル読込込みで q8_0 約2.18秒 / q4_k 約1.52秒。
-  CUDA/Vulkan ビルドはこのPCでは不可（CUDA 13.3 のコンパイラ判定失敗、Vulkan SDKなし）。
-  常駐 whisper GPU 0.32秒より遅いため既定 STT は whisper のまま。Haas は
-  GPUなし環境や句読点精度を優先する場合の代替候補。
-- 旧構成（small f16 CLI、毎回モデル読込）: 8.3〜11.38秒
+STT（CPU専用。GPU はローカルAI用に空けるため使わない）:
+- **既定: Haas-ja-v1.5 q8_0 常駐（--live-stdin --method draft、12スレッド）:
+  E2E 5回中央値でサーバー側 STT 0.60秒**（6.4秒テスト発話、句読点付き
+  完全一致。VM からの投稿込み wall 中央値 1.92秒は proxy/アップロード分）。
+  モデルは常駐プロセスに読込済みで、発話ごとに末尾無音で phrase を
+  commit し、committed テキストの差分を transcript にする。50発話または
+  committed 4000字で常駐を再起動する（再読込 約1秒）。
+- Haas q4_k（344MiB）常駐 probe: 0.51〜0.98秒で q8_0 とほぼ同等。
+  CLI 毎回起動はモデル読込込みで q8_0 約2.18秒 / q4_k 約1.52秒。
+- 参考（旧構成、GPU使用のため廃止）: whisper small-q5_1 CUDA常駐 0.32秒。
+  whisper CPU は small f16 4.53秒 / small-q5_1 4.07秒で、フォールバック用。
+- kotoba-whisper-v2.0-q5_0 CPU: 19.96秒・完全一致（不採用）。
 
 TTS（irodori-cpu-say、--low-memory なし）:
 - 全文（4.36秒音声）: threads 6 で3.40秒、threads 12 で2.73〜3.08秒
@@ -128,7 +136,9 @@ TTS（irodori-cpu-say、--low-memory なし）:
 ## 検証済み / 未検証
 
 検証済み（構築時 E2E）:
-- PC whisper.cpp で日本語テスト音声を正確に文字起こし
+- PC Haas-ja q8_0 常駐（CPU）で日本語テスト音声を正確に文字起こし
+  （E2E 5回、STT 中央値 0.60秒、返答音声 WAV 取得まで完了）
+- nvidia-smi compute apps に voice-call 系プロセスなし（GPU不使用を確認）
 - PC irodori-cpu で声ファイルを使った合成（WAV生成）
 - tailnet IP 経由で utterance 投稿 -> pending -> reply 投稿 -> status done
   -> audio WAV 取得までの一連
@@ -141,5 +151,5 @@ TTS（irodori-cpu-say、--low-memory なし）:
 
 ## ライセンス
 
-Apache-2.0（LICENSE 参照）。Irodori-TTS / whisper.cpp 本体とモデル重みの
+Apache-2.0（LICENSE 参照）。Irodori-TTS / Haas-ja / whisper.cpp 本体とモデル重みの
 ライセンスは各配布元に従うこと。
