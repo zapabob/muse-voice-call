@@ -8,7 +8,7 @@ New-Item -ItemType Directory -Force -Path "$root\logs" | Out-Null
 $listening = netstat -ano | Select-String '127.0.0.1:8791.*LISTENING'
 if (-not $listening) {
   $envs = ''
-  foreach ($n in 'VOICE_CALL_TAILNET_IP','VOICE_CALL_PORT','VOICE_CALL_WHISPER_EXE','VOICE_CALL_WHISPER_MODEL','VOICE_CALL_IRODORI_EXE','VOICE_CALL_IRODORI_MODEL','VOICE_CALL_VOICE') {
+  foreach ($n in 'VOICE_CALL_TAILNET_IP','VOICE_CALL_PORT','VOICE_CALL_WHISPER_EXE','VOICE_CALL_WHISPER_SERVER_EXE','VOICE_CALL_WHISPER_MODEL','VOICE_CALL_WHISPER_PORT','VOICE_CALL_TTS_THREADS','VOICE_CALL_FILLER_TEXT','VOICE_CALL_IRODORI_EXE','VOICE_CALL_IRODORI_MODEL','VOICE_CALL_VOICE') {
     $v = [Environment]::GetEnvironmentVariable($n)
     if ($v) { $envs += "set $n=$v&& " }
   }
