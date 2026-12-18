@@ -153,3 +153,22 @@ TTS（irodori-cpu-say、--low-memory なし）:
 
 Apache-2.0（LICENSE 参照）。Irodori-TTS / Haas-ja / whisper.cpp 本体とモデル重みの
 ライセンスは各配布元に従うこと。
+
+## speech.cpp バックエンド（任意・未計測の v1.5）
+
+`VOICE_CALL_STT=speechcpp` で、speech.cpp の常駐 worker
+（`speech worker MODEL --device cpu`、JSON Lines）を STT に使う。
+`VOICE_CALL_SPEECH_EXE` / `VOICE_CALL_SPEECH_MODEL` /
+`VOICE_CALL_SPEECH_THREADS` で実行ファイル・モデル・スレッド数を指定する。
+モデルは speech.cpp レイアウトの Haas-ja GGUF（重みは同梱しない）。
+失敗時は haas-gguf → whisper CPU へフォールバックする。既定は従来どおり
+haas-gguf（Haas-ja-v1.5 q8_0 CPU常駐、E2E中央値0.60秒）。
+
+2026-12-18 実測（Ryzen 5 4500、CPU、常駐worker、5回中央値、参考値）:
+speech.cpp 0.19.0 + Haas-ja-v1.0 Q4_K は6.4秒発話で0.606秒（12スレッド）、
+0.505秒（8スレッド）。Haas-ja-v1.5 の speech.cpp レイアウト GGUF は
+カタログ未掲載で、変換には Haas-ASR の実行が必要なため未計測。
+v1.5 で勝てば既定を切り替える。
+
+ライセンスは NOTICE.md 参照（speech.cpp / ggml / whisper.cpp は MIT、
+Haas-ja は Apache-2.0）。

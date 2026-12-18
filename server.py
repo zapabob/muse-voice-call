@@ -20,7 +20,7 @@ sent to the main chat. Thinking should live in one persistent chat session
 so the system prompt + history prefix can be reused (KV/prompt cache);
 see README.
 """
-import array, json, os, queue, re, struct, subprocess, threading, time, urllib.request, uuid, wave
+import array, base64, json, os, queue, re, struct, subprocess, threading, time, urllib.request, uuid, wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
@@ -42,6 +42,11 @@ STT_BACKEND = os.environ.get("VOICE_CALL_STT", "haas").strip().lower()
 HAAS_EXE = _env_path("VOICE_CALL_HAAS_EXE", ROOT / "haas" / "haas-gguf.exe")
 HAAS_MODEL = _env_path("VOICE_CALL_HAAS_MODEL", ROOT / "haas-ja-v1.5-q8_0.gguf")
 HAAS_THREADS = os.environ.get("VOICE_CALL_HAAS_THREADS", "12")
+# speech.cpp (MIT) resident worker backend; model is a speech.cpp-layout
+# Haas-ja GGUF. Selected with VOICE_CALL_STT=speechcpp. CPU only.
+SPEECH_EXE = _env_path("VOICE_CALL_SPEECH_EXE", ROOT / "speechcpp" / "speech.exe")
+SPEECH_MODEL = _env_path("VOICE_CALL_SPEECH_MODEL", ROOT / "Haas-629M-ja-v1.5-Q8_0.gguf")
+SPEECH_THREADS = os.environ.get("VOICE_CALL_SPEECH_THREADS", "12")
 IRODORI_EXE = _env_path("VOICE_CALL_IRODORI_EXE", ROOT / "irodori" / "irodori-cpu-say.exe")
 IRODORI_MODEL = _env_path("VOICE_CALL_IRODORI_MODEL",
                           ROOT / "irodori" / "Irodori-TTS-1.3B-PDD-4step-v5-Q8_0.gguf")
@@ -140,7 +145,7 @@ _haas_lock = threading.Lock()
 def _haas_reader(proc, q):
     try:
         for raw in proc.stdout:
-            q.put(raw.decode("utf-8", "replace").rstrip("\r\n"))
+            q.put((raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw).rstrip("\r\n"))
     except Exception:
         pass
     q.put(None)
@@ -227,7 +232,77 @@ def transcribe_haas(wav_path: Path) -> str:
                 if attempt == 1:
                     raise
     raise RuntimeError("haas failed")
+
+# --- STT: resident speech.cpp worker (CPU only, JSON Lines) ---
+_speech_proc = None
+_speech_lines = None
+_speech_lock = threading.Lock()
+def _speech_stop():
+    global _speech_proc
+    if _speech_proc:
+        try: _speech_proc.kill()
+        except Exception: pass
+    _speech_proc = None
+def ensure_speech():
+    global _speech_proc, _speech_lines
+    if _speech_proc and _speech_proc.poll() is None:
+        return True
+    if not SPEECH_EXE.exists() or not SPEECH_MODEL.exists():
+        return False
+    try:
+        _speech_proc = subprocess.Popen(
+            [str(SPEECH_EXE), "worker", str(SPEECH_MODEL),
+             "--device", "cpu", "--threads", SPEECH_THREADS],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
+        _speech_lines = queue.Queue()
+        threading.Thread(target=_haas_reader, args=(_speech_proc, _speech_lines),
+                         daemon=True).start()
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            line = _speech_lines.get(timeout=max(1, deadline - time.time()))
+            if line is None: break
+            if json.loads(line).get("type") == "ready": return True
+    except Exception:
+        pass
+    _speech_stop()
+    return False
+def transcribe_speechcpp(wav_path: Path) -> str:
+    pcm = _wav_pcm16k(wav_path)
+    raw = struct.pack("<%dh" % len(pcm),
+                      *[max(-32768, min(32767, int(x * 32768))) for x in pcm])
+    with _speech_lock:
+        for attempt in range(2):
+            if not ensure_speech():
+                raise RuntimeError("speech.cpp unavailable")
+            try:
+                rid = uuid.uuid4().hex[:12]
+                for msg in ({"type": "chunk", "id": rid, "seq": 0,
+                             "pcm": base64.b64encode(raw).decode()},
+                            {"type": "transcribe", "id": rid, "sample_rate": 16000}):
+                    _speech_proc.stdin.write(json.dumps(msg) + "\n")
+                _speech_proc.stdin.flush()
+                deadline = time.time() + 90
+                while time.time() < deadline:
+                    line = _speech_lines.get(timeout=max(1, deadline - time.time()))
+                    if line is None: raise RuntimeError("speech.cpp exited")
+                    msg = json.loads(line)
+                    if msg.get("id") != rid: continue
+                    if msg.get("type") == "end":
+                        return (msg.get("text") or "").strip()
+                    if msg.get("type") in ("error", "cancelled"):
+                        raise RuntimeError(str(msg.get("error") or msg))
+                raise RuntimeError("speech.cpp timeout")
+            except Exception:
+                _speech_stop()
+                if attempt == 1: raise
+    raise RuntimeError("speech.cpp failed")
 def transcribe(wav_path: Path) -> str:
+    if STT_BACKEND == "speechcpp":
+        try:
+            return transcribe_speechcpp(wav_path)
+        except Exception:
+            pass  # fall back to haas-gguf below
     if STT_BACKEND != "whisper-cpu":
         try:
             return transcribe_haas(wav_path)
@@ -357,6 +432,9 @@ class H(BaseHTTPRequestHandler):
                             "haas_model": HAAS_MODEL.exists(),
                             "haas_model_name": HAAS_MODEL.name,
                             "haas_running": bool(_haas_proc and _haas_proc.poll() is None),
+                            "speechcpp": SPEECH_EXE.exists(),
+                            "speechcpp_model": SPEECH_MODEL.exists(),
+                            "speechcpp_running": bool(_speech_proc and _speech_proc.poll() is None),
                             "whisper": WHISPER.exists(),
                             "whisper_server": WHISPER_SERVER.exists(),
                             "whisper_model": WHISPER_MODEL.exists(),
